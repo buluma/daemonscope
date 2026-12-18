@@ -100,7 +100,7 @@ struct PlistDiscovery: Sendable {
 
     /// The fully resolved path when `file` is a symlink, else `nil`. Uses realpath(3) because
     /// `resolvingSymlinksInPath()` rewrites "/private/var/…" back to "/var/…", which launchd never reports.
-    private static func symlinkTarget(of file: URL) -> String? {
+    static func symlinkTarget(of file: URL) -> String? {
         guard (try? file.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true,
               let resolved = realpath(file.path, nil)
         else { return nil }
