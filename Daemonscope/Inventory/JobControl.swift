@@ -307,3 +307,34 @@ struct JobController: Sendable {
         var err = Data()
     }
 }
+
+extension JobAction {
+    /// Stops something or keeps it from running, so the confirmation shows it as destructive.
+    var isDestructive: Bool { self == .stop || self == .unload || self == .disable }
+
+    /// What the action will do, for the confirmation dialog. States plainly what persists and what launchd
+    /// may undo on its own.
+    func consequence(for target: JobTarget) -> String {
+        let keepsAlive = if case .always(false) = target.disk.keepAlive { false } else { target.disk.keepAlive != nil }
+        switch self {
+        case .start:
+            return "Starts the job now."
+        case .restart:
+            return "Stops the running process and starts it again."
+        case .stop:
+            return keepsAlive
+                ? "Sends SIGTERM to the running process. The job has KeepAlive, so launchd will probably start it again. Unload or disable it to keep it stopped."
+                : "Sends SIGTERM to the running process. The job stays loaded and can start again on demand."
+        case .load:
+            return "Loads the job into \(target.domain) until you log out."
+                + (target.disk.runAtLoad == true ? " It has RunAtLoad, so it starts right away." : "")
+        case .unload:
+            return "Stops the job if it's running and removes it from launchd. It's loaded again at your next login unless you disable it."
+        case .enable:
+            return "Lets launchd load this job again. This setting persists across reboots."
+        case .disable:
+            return "Stops launchd from loading this job, including at login. This setting persists across reboots."
+                + (target.loaded != nil ? " The job is loaded now and stays loaded until you unload it." : "")
+        }
+    }
+}
