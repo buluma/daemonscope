@@ -17,6 +17,8 @@ final class InventoryStore {
     /// Why the most recent launchd query failed; `nil` after a success.
     private(set) var loadedError: String?
     private(set) var isRefreshing = false
+    /// The job an action is running on; only one action runs at a time.
+    private(set) var actionInProgress: InventoryEntry.ID?
 
     /// Partial problems in the launchd snapshot in use: a domain that couldn't be listed, missing details, or
     /// conflicting (forged) dump entries.
@@ -25,17 +27,22 @@ final class InventoryStore {
     private var loaded: LoadedSnapshot?
     private let discovery: PlistDiscovery
     private let collector: LaunchctlCollector
-    private let uid: uid_t
+    private let controller: JobController
+    let uid: uid_t
     private var timerTask: Task<Void, Never>?
+    /// Set when an action finished during a refresh, whose results may predate the action.
+    private var refreshAgain = false
 
     init(
         discovery: PlistDiscovery = .standard(),
         collector: LaunchctlCollector = .live,
+        controller: JobController = .live,
         uid: uid_t = getuid(),
         refreshInterval: Duration? = defaultRefreshInterval
     ) {
         self.discovery = discovery
         self.collector = collector
+        self.controller = controller
         self.uid = uid
         if let refreshInterval {
             startTimer(every: refreshInterval)
@@ -43,12 +50,19 @@ final class InventoryStore {
     }
 
     /// Runs a refresh off the main thread. A call made while one is already running is ignored rather than
-    /// queued, so refreshes never overlap.
+    /// queued, so refreshes never overlap. An action that finishes during a refresh makes it run once more, since
+    /// that refresh's results may predate the action.
     func refresh() async {
         guard !isRefreshing else { return }
         isRefreshing = true
         defer { isRefreshing = false }
+        repeat {
+            refreshAgain = false
+            await refreshOnce()
+        } while refreshAgain
+    }
 
+    private func refreshOnce() async {
         let discovery = discovery
         let collector = collector
         async let diskScan = Task.detached(priority: .utility) { discovery.scan() }.value
@@ -67,6 +81,26 @@ final class InventoryStore {
         }
         scan = newScan
         entries = JobInventory.merge(disk: newScan.jobs, loaded: loaded, uid: uid)
+    }
+
+    /// Runs `action` on `entry` off the main thread, then refreshes so the result shows. Throws why it was
+    /// refused or failed; a refused action changes nothing.
+    func perform(_ action: JobAction, on entry: InventoryEntry) async throws {
+        guard actionInProgress == nil else { throw JobControlError.notManageable("Another action is still running.") }
+        actionInProgress = entry.id
+        defer { actionInProgress = nil }
+
+        let controller = controller
+        let result = await Task.detached(priority: .userInitiated) {
+            Result { try controller.perform(action, on: entry) }
+        }.value
+        // Refresh even after a failure: a timed-out or failed action may still have changed something.
+        if isRefreshing {
+            refreshAgain = true
+        } else {
+            await refresh()
+        }
+        try result.get()
     }
 
     private func startTimer(every interval: Duration) {

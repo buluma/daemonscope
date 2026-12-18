@@ -1,8 +1,8 @@
 # Daemonscope
 
-A read-only macOS menu bar app for inspecting launchd jobs and Launch Services registrations.
+A macOS menu bar app for inspecting launchd jobs and Launch Services registrations, and for managing your own launch agents.
 
-It shows which launchd jobs exist on disk, which ones launchd has loaded, whether they're running or disabled, and which apps handle which URL schemes and file types. It never loads, unloads, disables or edits anything.
+It shows which launchd jobs exist on disk, which ones launchd has loaded, whether they're running or disabled, and which apps handle which URL schemes and file types. It can start, stop, load, unload, enable and disable agents in your own login session, and leaves everything else read-only. It never edits or deletes plists.
 
 ## Requirements
 
@@ -50,6 +50,25 @@ Every job plist found on disk, merged with what launchd reports as loaded:
 - Apple's jobs are hidden by default. A job counts as Apple's only when its plist is under `/System/Library` or `/Library/Apple`, which System Integrity Protection guards; a `com.apple.*` label alone doesn't count, since anyone with admin rights can choose it.
 - Per-app instances created for running apps are hidden by default too; the Filter menu shows them.
 - Environment variables in plists can hold secrets. They stay hidden until you ask, and are never logged.
+
+### Managing agents
+
+The detail pane's **Manage** section and the table's right-click menu offer actions for agents from `~/Library/LaunchAgents` and `/Library/LaunchAgents` in your own `gui` or `user` domain. These need no admin rights. Every action asks for confirmation first and names the label, plist and program it acts on.
+
+| Action | launchctl | Lasts |
+| --- | --- | --- |
+| Start | `kickstart` | — |
+| Restart | `kickstart -k` | — |
+| Stop | `kill SIGTERM` | Until launchd starts it again. A job with KeepAlive usually restarts right away. |
+| Load | `bootstrap` | Until you log out. |
+| Unload | `bootout` | Until your next login. |
+| Enable / Disable | `enable` / `disable` | Across reboots. Disabling a loaded job doesn't stop it; unload it too. |
+
+Which actions are offered depends on the job's state. A disabled job offers only Enable, because launchd won't load a disabled job.
+
+Everything else is read-only, and the Manage section says why: Apple's jobs, daemons (they run as root), app-bundled agents (their app registers them; use System Settings → General → Login Items), per-app instances, and any job whose state is Unknown or whose launchd output looked forged.
+
+Before acting, Daemonscope asks launchd about the job again and refuses if its plist or program changed since the last refresh. Before Load, it re-reads the plist and refuses unless it matches what you were shown and only you or root can change it. launchctl is never killed partway through an action: if it takes longer than 60 seconds, Daemonscope reports the result as unknown and refreshes. The menu bar stays read-only.
 
 ### Launch Services
 

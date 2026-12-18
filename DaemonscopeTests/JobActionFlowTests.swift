@@ -1,0 +1,160 @@
+import Foundation
+import Testing
+@testable import Daemonscope
+
+/// Counts collections and records the action calls a store's controller makes.
+private final class Recorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _collections = 0
+    private var _actions: [[String]] = []
+    var actResult: Result<String, Error> = .success("")
+    /// Held until released, so a test can keep an action running.
+    let actGate = DispatchSemaphore(value: 0)
+    var holdsActions = false
+
+    var collections: Int { lock.withLock { _collections } }
+    var actions: [[String]] { lock.withLock { _actions } }
+
+    func collector(_ snapshot: LoadedSnapshot) -> LaunchctlCollector {
+        LaunchctlCollector { [self] in
+            lock.withLock { _collections += 1 }
+            return snapshot
+        }
+    }
+
+    func controller(printing output: String) -> JobController {
+        JobController(
+            uid: 501,
+            query: { _, _ in output },
+            act: { [self] args, _ in
+                lock.withLock { _actions.append(args) }
+                if holdsActions { actGate.wait() }
+                return try actResult.get()
+            },
+            readPlist: { _, _ in throw CocoaError(.fileReadNoSuchFile) })
+    }
+}
+
+@MainActor
+struct JobActionFlowTests {
+    private let label = "com.example.a"
+
+    /// A user agents folder holding one plist, with paths resolved the way discovery reports them.
+    private func fixture() throws -> (folder: URL, plist: String) {
+        let unresolved = FileManager.default.temporaryDirectory
+            .appendingPathComponent("daemonscope-actions-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: unresolved, withIntermediateDirectories: true)
+        guard let resolved = realpath(unresolved.path, nil) else { throw CocoaError(.fileNoSuchFile) }
+        defer { free(resolved) }
+        let folder = URL(fileURLWithPath: String(cString: resolved), isDirectory: true)
+        let plist = folder.appendingPathComponent("\(label).plist")
+        try PropertyListSerialization.data(fromPropertyList: ["Label": label], format: .xml, options: 0).write(to: plist)
+        return (folder, plist.path)
+    }
+
+    private func store(folder: URL, plist: String, recorder: Recorder) -> InventoryStore {
+        let snapshot = LoadedSnapshot(
+            jobs: [LoadedJob(domain: "gui/501", label: label, path: plist, submittedBy: nil, type: nil,
+                             state: "running", pid: 7, program: nil, lastExit: nil, parentBundleID: nil)],
+            disabled: [:])
+        return InventoryStore(
+            discovery: PlistDiscovery(jobDirectories: [.init(url: folder, location: .userAgents)], appSearchRoots: []),
+            collector: recorder.collector(snapshot),
+            controller: recorder.controller(printing: "gui/501/\(label) = {\n\tpath = \(plist)\n\tstate = running\n}\n"),
+            uid: 501, refreshInterval: nil)
+    }
+
+    @Test func performRunsTheActionAndRefreshes() async throws {
+        let (folder, plist) = try fixture()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let recorder = Recorder()
+        let store = store(folder: folder, plist: plist, recorder: recorder)
+        await store.refresh()
+        let entry = try #require(store.entries.first)
+
+        try await store.perform(.stop, on: entry)
+
+        #expect(recorder.actions == [["kill", "SIGTERM", "gui/501/\(label)"]])
+        #expect(recorder.collections == 2)
+        #expect(store.actionInProgress == nil)
+    }
+
+    @Test func aFailedActionThrowsAndStillRefreshes() async throws {
+        let (folder, plist) = try fixture()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let recorder = Recorder()
+        recorder.actResult = .failure(LaunchctlCollector.CollectError.exited(3, "No process to signal."))
+        let store = store(folder: folder, plist: plist, recorder: recorder)
+        await store.refresh()
+        let entry = try #require(store.entries.first)
+
+        await #expect(throws: JobControlError.failed(3, "No process to signal.")) {
+            try await store.perform(.stop, on: entry)
+        }
+        #expect(recorder.collections == 2)
+        #expect(store.actionInProgress == nil)
+    }
+
+    @Test func onlyOneActionRunsAtATime() async throws {
+        let (folder, plist) = try fixture()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let recorder = Recorder()
+        recorder.holdsActions = true
+        let store = store(folder: folder, plist: plist, recorder: recorder)
+        await store.refresh()
+        let entry = try #require(store.entries.first)
+
+        let first = Task { try await store.perform(.stop, on: entry) }
+        while store.actionInProgress == nil { await Task.yield() }
+        #expect(store.actionInProgress == entry.id)
+        await #expect(throws: JobControlError.self) { try await store.perform(.restart, on: entry) }
+
+        recorder.actGate.signal()
+        try await first.value
+        #expect(recorder.actions.count == 1)
+    }
+}
+
+struct JobActionMessageTests {
+    private func target(keepAlive: DiskJob.KeepAlive? = nil, runAtLoad: Bool? = nil, loaded: Bool = true) -> JobTarget {
+        let disk = DiskJob(
+            path: "/Users/me/Library/LaunchAgents/a.plist", location: .userAgents, owningApp: nil, label: "com.example.a",
+            program: "/usr/local/bin/a", bundleProgram: nil, programArguments: [], runAtLoad: runAtLoad,
+            disabledInPlist: nil, keepAlive: keepAlive, startInterval: nil, environmentVariables: [:])
+        let job = LoadedJob(
+            domain: "gui/501", label: "com.example.a", path: disk.path, submittedBy: nil, type: nil, state: "running",
+            pid: 1, program: nil, lastExit: nil, parentBundleID: nil)
+        return JobTarget(domain: "gui/501", label: "com.example.a", disk: disk, loaded: loaded ? job : nil)
+    }
+
+    @Test func persistentActionsSayTheyPersist() {
+        #expect(JobAction.disable.consequence(for: target()).contains("persists across reboots"))
+        #expect(JobAction.enable.consequence(for: target()).contains("persists across reboots"))
+        #expect(JobAction.disable.consequence(for: target()).contains("stays loaded until you unload it"))
+        #expect(!JobAction.disable.consequence(for: target(loaded: false)).contains("stays loaded"))
+    }
+
+    @Test func stopWarnsWhenKeepAliveWillRestartTheJob() {
+        #expect(JobAction.stop.consequence(for: target(keepAlive: .always(true))).contains("KeepAlive"))
+        #expect(JobAction.stop.consequence(for: target(keepAlive: .conditional(["SuccessfulExit"]))).contains("KeepAlive"))
+        #expect(!JobAction.stop.consequence(for: target(keepAlive: .always(false))).contains("KeepAlive"))
+        #expect(!JobAction.stop.consequence(for: target()).contains("KeepAlive"))
+    }
+
+    @Test func loadMentionsRunAtLoad() {
+        #expect(JobAction.load.consequence(for: target(runAtLoad: true, loaded: false)).contains("RunAtLoad"))
+        #expect(!JobAction.load.consequence(for: target(loaded: false)).contains("RunAtLoad"))
+    }
+
+    @Test func onlyActionsThatStopSomethingAreDestructive() {
+        #expect(JobAction.allCases.filter(\.isDestructive) == [.stop, .unload, .disable])
+    }
+
+    @Test func confirmationNamesTheLabelPlistAndProgram() {
+        let message = JobActionRequest(action: .unload, entry: InventoryEntry(
+            disk: nil, loaded: nil, disabledOverride: nil, state: .running), target: target()).message
+        #expect(message.contains("Label: com.example.a"))
+        #expect(message.contains("Plist: /Users/me/Library/LaunchAgents/a.plist"))
+        #expect(message.contains("Program: /usr/local/bin/a"))
+    }
+}

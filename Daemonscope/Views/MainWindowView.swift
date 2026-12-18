@@ -14,6 +14,10 @@ struct MainWindowView: View {
     @State private var filter = JobFilter()
     @State private var selection: InventoryEntry.ID?
     @State private var launchServicesSelection: LaunchServicesSelection?
+    /// The selected job's plist, so the selection survives a Load or Unload, which changes the row's ID.
+    @State private var selectedPlist: String?
+    @State private var pendingAction: JobActionRequest?
+    @State private var actionFailure: String?
 
     var body: some View {
         // Three real columns rather than a table and detail sharing one HSplitView, so the table and the detail
@@ -26,7 +30,7 @@ struct MainWindowView: View {
         } content: {
             switch section {
             case .launchd, nil:
-                JobTableView(store: store, filter: $filter, selection: $selection)
+                JobTableView(store: store, filter: $filter, selection: $selection, request: { pendingAction = $0 })
                     .navigationSplitViewColumnWidth(min: 560, ideal: 720)
             case .launchServices:
                 LaunchServicesView(store: launchServices, selection: $launchServicesSelection)
@@ -36,13 +40,50 @@ struct MainWindowView: View {
             if section == .launchServices {
                 LaunchServicesDetailView(store: launchServices, selection: launchServicesSelection)
             } else if let entry = store.entries.first(where: { $0.id == selection }) {
-                JobDetailView(entry: entry, scanDate: store.scan?.date, loadedDate: store.loadedDate)
+                JobDetailView(entry: entry, store: store, request: { pendingAction = $0 })
             } else {
                 ContentUnavailableView("No Job Selected", systemImage: "sidebar.right")
             }
         }
         .navigationTitle("Daemonscope")
         .frame(minWidth: 1080, minHeight: 480)
+        .onChange(of: selection) {
+            selectedPlist = store.entries.first { $0.id == selection }?.disk?.path
+        }
+        .onChange(of: store.entries) {
+            guard !store.entries.contains(where: { $0.id == selection }), let selectedPlist else { return }
+            selection = store.entries.first { $0.disk?.path == selectedPlist }?.id
+        }
+        .confirmationDialog(
+            pendingAction?.title ?? "", isPresented: Binding(
+                get: { pendingAction != nil }, set: { if !$0 { pendingAction = nil } }),
+            presenting: pendingAction
+        ) { request in
+            Button(request.action.displayName, role: request.action.isDestructive ? .destructive : nil) {
+                run(request)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { request in
+            Text(request.message)
+        }
+        .alert(
+            "Action Failed", isPresented: Binding(
+                get: { actionFailure != nil }, set: { if !$0 { actionFailure = nil } })
+        ) {
+            Button("OK") {}
+        } message: {
+            Text(actionFailure ?? "")
+        }
+    }
+
+    private func run(_ request: JobActionRequest) {
+        Task {
+            do {
+                try await store.perform(request.action, on: request.entry)
+            } catch {
+                actionFailure = error.localizedDescription
+            }
+        }
     }
 }
 
@@ -92,6 +133,7 @@ private struct JobTableView: View {
     let store: InventoryStore
     @Binding var filter: JobFilter
     @Binding var selection: InventoryEntry.ID?
+    let request: (JobActionRequest) -> Void
 
     @State private var sortOrder = [KeyPathComparator(\InventoryEntry.sortLabel)]
 
@@ -106,6 +148,11 @@ private struct JobTableView: View {
             TableColumn("Domain", value: \.domainText) { Text($0.domainText) }
                 .width(min: 60, ideal: 80, max: 110)
             TableColumn("Source", value: \.sourceText) { Text($0.sourceText).foregroundStyle(.secondary) }
+        }
+        .contextMenu(forSelectionType: InventoryEntry.ID.self) { ids in
+            if ids.count == 1, let entry = store.entries.first(where: { $0.id == ids.first }) {
+                JobActionMenuItems(entry: entry, store: store, request: request)
+            }
         }
         // Filters live in a bar inside this column, not the window toolbar: on macOS the toolbar only splits at
         // the sidebar, so toolbar items here would drift to the far trailing edge, over the detail pane.
@@ -262,8 +309,11 @@ private struct IssuesButton: View {
 
 private struct JobDetailView: View {
     let entry: InventoryEntry
-    let scanDate: Date?
-    let loadedDate: Date?
+    let store: InventoryStore
+    let request: (JobActionRequest) -> Void
+
+    private var scanDate: Date? { store.scan?.date }
+    private var loadedDate: Date? { store.loadedDate }
 
     @State private var revealEnvironment = false
 
@@ -276,6 +326,7 @@ private struct JobDetailView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+            JobActionsSection(entry: entry, store: store, request: request)
             if let loaded = entry.loaded {
                 launchdSection(loaded)
             } else if let override = entry.disabledOverride {
