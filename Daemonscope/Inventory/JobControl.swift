@@ -174,7 +174,7 @@ struct JobController: Sendable {
     /// Read-only launchctl calls (`print`).
     let query: Launchctl
     /// launchctl calls that change state. Must not kill launchctl on timeout.
-    let act: @Sendable ([String], Duration, DispatchGroup) throws -> String
+    let act: @Sendable ([String], Duration, ActionCompletion) throws -> String
     let readPlist: @Sendable (String, JobLocation) throws -> PlistFile
 
     static let live = JobController(
@@ -184,7 +184,7 @@ struct JobController: Sendable {
         readPlist: JobController.readPlistFile)
 
     /// Checks `entry` again and runs `action`. Blocks, so call it off the main actor.
-    func perform(_ action: JobAction, on entry: InventoryEntry, completion: DispatchGroup = DispatchGroup()) throws {
+    func perform(_ action: JobAction, on entry: InventoryEntry, completion: ActionCompletion = ActionCompletion()) throws {
         let target: JobTarget
         switch JobControl.eligibility(for: entry, uid: uid) {
         case .readOnly(let reason):
@@ -265,8 +265,11 @@ struct JobController: Sendable {
             isWritableByOthers: resolved.st_mode & (S_IWGRP | S_IWOTH) != 0)
     }
 
+    /// Never kill a state-changing command halfway through bootstrap or bootout. At the deadline
+    /// this throws timedOut and leaves the command running. Its stdout is discarded. Completion
+    /// signals eventual exit and carries the exit status and bounded stderr on failure.
     static func runAction(
-        executable: String, arguments: [String], timeout: Duration, completion: DispatchGroup = DispatchGroup()
+        executable: String, arguments: [String], timeout: Duration, completion: ActionCompletion = ActionCompletion()
     ) throws -> String {
         try LaunchctlRunner.run(
             executable: executable, arguments: arguments, timeout: timeout, policy: .trackAction(completion))
@@ -288,8 +291,8 @@ extension JobAction {
             return "Stops the running process and starts it again."
         case .stop:
             return keepsAlive
-                ? "Sends SIGTERM to the running process. The job has KeepAlive, so launchd will probably start it again. Unload or disable it to keep it stopped."
-                : "Sends SIGTERM to the running process. The job stays loaded and can start again on demand."
+                ? "Sends SIGTERM to the running process. The plist on disk specifies KeepAlive. launchd may restart the job immediately. The loaded job may use older settings."
+                : "Sends SIGTERM to the running process. The job stays loaded and can start again on demand. It may use older settings and restart immediately."
         case .load:
             return "Loads the job into \(target.domain) until you log out."
                 + (target.disk.runAtLoad == true ? " It has RunAtLoad, so it starts right away." : "")

@@ -17,19 +17,35 @@ final class InventoryStore {
     /// Why the most recent launchd query failed; `nil` after a success.
     private(set) var loadedError: String?
     private(set) var isRefreshing = false
-    /// The job an action is running on; only one action runs at a time.
+
+    /// The lock spans execution, any wait for a late exit, and the follow-up inventory check.
     enum ActionState: Equatable {
         case idle
         case running(InventoryEntry.ID)
         case timedOut(InventoryEntry.ID)
-        case awaitingRefresh(InventoryEntry.ID)
+        case awaitingRefresh(InventoryEntry.ID, afterTimeout: Bool)
     }
 
     private(set) var actionState: ActionState = .idle
+    var lateActionMessage: String?
+
+    var actionStatus: String? {
+        switch actionState {
+        case .idle, .running: nil
+        case .timedOut:
+            "Actions paused while launchctl finishes. If it hangs, restarting Daemonscope clears the lock but leaves the command running."
+        case .awaitingRefresh:
+            loadedError != nil && !isRefreshing
+                ? "Actions paused because the inventory check failed. Click Refresh to retry."
+                : "Actions paused while the inventory refreshes."
+        }
+    }
+
+    /// The job an action is running on; only one action runs at a time.
     var actionInProgress: InventoryEntry.ID? {
         switch actionState {
         case .idle: nil
-        case .running(let id), .timedOut(let id), .awaitingRefresh(let id): id
+        case .running(let id), .timedOut(let id), .awaitingRefresh(let id, _): id
         }
     }
 
@@ -73,7 +89,10 @@ final class InventoryStore {
             refreshAgain = false
             await refreshOnce()
         } while refreshAgain
-        if case .awaitingRefresh = actionState { actionState = .idle }
+        // A failed collection retains stale entries. After a timeout, wait for a successful retry.
+        if case .awaitingRefresh(_, let afterTimeout) = actionState, !afterTimeout || loadedError == nil {
+            actionState = .idle
+        }
     }
 
     private func refreshOnce() async {
@@ -102,7 +121,7 @@ final class InventoryStore {
     func perform(_ action: JobAction, on entry: InventoryEntry) async throws {
         guard actionInProgress == nil else { throw JobControlError.notManageable("Another action is still running.") }
         actionState = .running(entry.id)
-        let completion = DispatchGroup()
+        let completion = ActionCompletion()
 
         let controller = controller
         let result = await Task.detached(priority: .userInitiated) {
@@ -110,8 +129,18 @@ final class InventoryStore {
         }.value
         if case .failure(let error) = result, error as? JobControlError == .timedOut {
             actionState = .timedOut(entry.id)
-            completion.notify(queue: .main) { [weak self] in
-                Task { await self?.reconcile(entry.id) }
+            let id = entry.id
+            let description = "\(action.displayName) for \(entry.label ?? id)"
+            completion.group.notify(queue: .main) { [weak self] in
+                Task { @MainActor in
+                    guard let self else { return }
+                    if let failure = completion.failure {
+                        self.lateActionMessage = "\(description) failed after timing out. \(failure.localizedDescription)"
+                    } else {
+                        self.lateActionMessage = "\(description) completed after timing out."
+                    }
+                    await self.reconcile(id, afterTimeout: true)
+                }
             }
             // Show any partial effect promptly. Only a refresh started after exit can unlock actions.
             if isRefreshing {
@@ -125,8 +154,8 @@ final class InventoryStore {
         try result.get()
     }
 
-    private func reconcile(_ id: InventoryEntry.ID) async {
-        actionState = .awaitingRefresh(id)
+    private func reconcile(_ id: InventoryEntry.ID, afterTimeout: Bool = false) async {
+        actionState = .awaitingRefresh(id, afterTimeout: afterTimeout)
         // Even a failed action may have changed something.
         if isRefreshing {
             refreshAgain = true

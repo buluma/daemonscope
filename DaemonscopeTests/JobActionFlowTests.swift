@@ -12,8 +12,10 @@ private final class Recorder: @unchecked Sendable {
     let actGate = DispatchSemaphore(value: 0)
     var holdsActions = false
     var simulateTimeout = false
+    var lateFailure: JobControlError?
     let refreshGate = DispatchSemaphore(value: 0)
     var holdSecondCollection = false
+    var failingCollection: Int?
 
     var collections: Int { lock.withLock { _collections } }
     var actions: [[String]] { lock.withLock { _actions } }
@@ -25,6 +27,7 @@ private final class Recorder: @unchecked Sendable {
                 return _collections
             }
             if holdSecondCollection && count == 2 { refreshGate.wait() }
+            if count == failingCollection { throw LaunchctlCollector.CollectError.timedOut }
             return snapshot
         }
     }
@@ -35,10 +38,10 @@ private final class Recorder: @unchecked Sendable {
             query: { _, _ in output },
             act: { [self] args, _, completion in
                 if simulateTimeout {
-                    completion.enter()
+                    completion.group.enter()
                     DispatchQueue.global().async { [self] in
                         actGate.wait()
-                        completion.leave()
+                        completion.finish(lateFailure)
                     }
                 }
                 lock.withLock { _actions.append(args) }
@@ -109,6 +112,35 @@ struct JobActionFlowTests {
         #expect(store.actionInProgress == nil)
     }
 
+    @Test func failedPostExitRefreshKeepsActionsLockedUntilRetry() async throws {
+        let (folder, plist) = try fixture()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let recorder = Recorder()
+        recorder.simulateTimeout = true
+        recorder.failingCollection = 3
+        recorder.lateFailure = .failed(3, "No process to signal.")
+        recorder.actResult = .failure(LaunchctlCollector.CollectError.timedOut)
+        let store = store(folder: folder, plist: plist, recorder: recorder)
+        await store.refresh()
+        let entry = try #require(store.entries.first)
+        await #expect(throws: JobControlError.timedOut) { try await store.perform(.stop, on: entry) }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while (recorder.collections < 2 || store.isRefreshing), ContinuousClock.now < deadline { await Task.yield() }
+        recorder.actGate.signal()
+        while (recorder.collections < 3 || store.isRefreshing), ContinuousClock.now < deadline { await Task.yield() }
+        #expect(store.loadedError != nil)
+        #expect(store.lateActionMessage?.contains("No process to signal.") == true)
+        #expect(store.actionStatus?.contains("Refresh") == true)
+        #expect(store.actionState == .awaitingRefresh(entry.id, afterTimeout: true))
+        await #expect(throws: JobControlError.notManageable("Another action is still running.")) {
+            try await store.perform(.restart, on: entry)
+        }
+        #expect(recorder.actions.count == 1)
+        await store.refresh()
+        #expect(store.actionState == .idle)
+        #expect(store.loadedError == nil)
+    }
+
     @Test func timeoutDuringRefreshQueuesAnotherScanBeforeExit() async throws {
         let (folder, plist) = try fixture()
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -134,6 +166,7 @@ struct JobActionFlowTests {
         while store.actionInProgress != nil, ContinuousClock.now < deadline { await Task.yield() }
         #expect(store.actionState == .idle)
         #expect(recorder.collections == 4)
+        #expect(store.lateActionMessage?.contains("completed") == true)
     }
 
     @Test func timeoutKeepsActionsLockedUntilExitAndRefresh() async throws {
@@ -153,13 +186,14 @@ struct JobActionFlowTests {
         }
         #expect(recorder.actions.count == 1)
         #expect(store.actionState == .timedOut(entry.id))
+        #expect(store.actionStatus?.contains("launchctl") == true)
         // The timeout refresh is still collecting a snapshot when the action exits.
         let deadline = ContinuousClock.now + .seconds(5)
         while recorder.collections < 2, ContinuousClock.now < deadline { await Task.yield() }
         #expect(recorder.collections == 2)
         recorder.actGate.signal()
         while store.actionState == .timedOut(entry.id), ContinuousClock.now < deadline { await Task.yield() }
-        #expect(store.actionState == .awaitingRefresh(entry.id))
+        #expect(store.actionState == .awaitingRefresh(entry.id, afterTimeout: true))
         #expect(store.actionInProgress == entry.id)
         recorder.refreshGate.signal()
         while store.actionInProgress != nil, ContinuousClock.now < deadline { await Task.yield() }
@@ -211,6 +245,11 @@ struct JobActionMessageTests {
         #expect(JobAction.stop.consequence(for: target(keepAlive: .conditional(["SuccessfulExit"]))).contains("KeepAlive"))
         #expect(!JobAction.stop.consequence(for: target(keepAlive: .always(false))).contains("KeepAlive"))
         #expect(!JobAction.stop.consequence(for: target()).contains("KeepAlive"))
+    }
+
+    @Test func stopDistinguishesDiskSettingsFromLoadedSettings() {
+        #expect(JobAction.stop.consequence(for: target(keepAlive: .always(true))).contains("on disk"))
+        #expect(JobAction.stop.consequence(for: target()).contains("older settings"))
     }
 
     @Test func loadMentionsRunAtLoad() {

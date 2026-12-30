@@ -59,7 +59,7 @@ The detail pane's **Manage** section and the table's right-click menu offer acti
 | --- | --- | --- |
 | Start | `kickstart` | — |
 | Restart | `kickstart -k` | — |
-| Stop | `kill SIGTERM` | Until launchd starts it again. A job with KeepAlive usually restarts right away. |
+| Stop | `kill SIGTERM` | Until launchd starts it again. A job with KeepAlive usually restarts right away. The loaded settings can differ from the plist on disk. |
 | Load | `bootstrap` | Until you log out. |
 | Unload | `bootout` | Until your next login. |
 | Enable / Disable | `enable` / `disable` | Across reboots. Disabling a loaded job doesn't stop it; unload it too. |
@@ -68,7 +68,7 @@ Which actions are offered depends on the job's state. A disabled job offers only
 
 Everything else is read-only, and the Manage section says why: Apple's jobs, daemons (they run as root), app-bundled agents (their app registers them; use System Settings → General → Login Items), per-app instances, and any job whose state is Unknown or whose launchd output looked forged.
 
-If the loaded program differs from the one on disk, the confirmation shows both. Before acting, Daemonscope asks launchd about the job again and refuses if its plist or program changed since the last refresh. Before Load, it re-reads the plist and refuses unless it matches what you were shown and only you or root can change it. launchctl is never killed partway through an action: if it takes longer than 60 seconds, Daemonscope reports the result as unknown and refreshes. Further actions stay paused until the command exits and a fresh inventory check finishes. The menu bar stays read-only.
+If the loaded program differs from the one on disk, the confirmation shows both. Before acting, Daemonscope asks launchd about the job again and refuses if its plist or program changed since the last refresh. Before Load, it re-reads the plist and refuses unless it matches what you were shown and only you or root can change it. launchctl is never killed partway through an action: if it takes longer than 60 seconds, Daemonscope reports the result as unknown and refreshes. The Launchd table shows the eventual command result, including the exit status and error text on failure. Further actions stay paused until the command exits and a fresh inventory check succeeds. If the check fails, click Refresh or wait for the scheduled retry. Restarting Daemonscope clears the lock but does not stop a command that is still running. The menu bar stays read-only.
 
 ### Launch Services
 

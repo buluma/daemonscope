@@ -297,10 +297,21 @@ struct JobActionRunnerTests {
         }
     }
 
+    @Test func reportsLateNonzeroExitWithStderr() throws {
+        let completion = ActionCompletion()
+        #expect(throws: LaunchctlCollector.CollectError.timedOut) {
+            try JobController.runAction(
+                executable: "/bin/sh", arguments: ["-c", "sleep 0.3; echo refused >&2; exit 7"],
+                timeout: .milliseconds(50), completion: completion)
+        }
+        try #require(completion.group.wait(timeout: .now() + 5) == .success)
+        #expect(completion.failure == .failed(7, "refused"))
+    }
+
     @Test func stopsWaitingAtTheDeadlineWithoutKillingTheCommand() throws {
         let marker = FileManager.default.temporaryDirectory.appendingPathComponent("daemonscope-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: marker) }
-        let completion = DispatchGroup()
+        let completion = ActionCompletion()
         let start = ContinuousClock.now
         #expect(throws: LaunchctlCollector.CollectError.timedOut) {
             try JobController.runAction(
@@ -308,8 +319,8 @@ struct JobActionRunnerTests {
                 completion: completion)
         }
         #expect(ContinuousClock.now - start < .milliseconds(450))
-        #expect(completion.wait(timeout: .now()) == .timedOut)
-        #expect(completion.wait(timeout: .now() + 5) == .success)
+        #expect(completion.group.wait(timeout: .now()) == .timedOut)
+        #expect(completion.group.wait(timeout: .now() + 5) == .success)
         // Left running, the command finishes its work.
         let deadline = ContinuousClock.now + .seconds(5)
         while !FileManager.default.fileExists(atPath: marker.path), ContinuousClock.now < deadline {

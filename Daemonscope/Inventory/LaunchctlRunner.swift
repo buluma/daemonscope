@@ -1,11 +1,22 @@
 import Foundation
 
+/// One writer records the late result before leaving the group. Read it only after wait or notify.
+final class ActionCompletion: @unchecked Sendable {
+    let group = DispatchGroup()
+    private(set) var failure: JobControlError?
+
+    func finish(_ error: JobControlError?) {
+        failure = error
+        group.leave()
+    }
+}
+
 /// Blocking subprocess I/O shared by launchctl queries and actions.
 enum LaunchctlRunner {
     enum TimeoutPolicy {
         case terminateQuery
-        /// The caller supplies a fresh group to observe eventual exit even after the deadline.
-        case trackAction(DispatchGroup)
+        /// The caller supplies a fresh completion to observe eventual exit even after the deadline.
+        case trackAction(ActionCompletion)
     }
 
     static func run(executable: String, arguments: [String], timeout: Duration, policy: TimeoutPolicy) throws -> String {
@@ -17,11 +28,7 @@ enum LaunchctlRunner {
         process.standardOutput = stdout
         process.standardError = stderr
         process.standardInput = FileHandle.nullDevice
-        let exited: DispatchGroup
-        switch policy {
-        case .terminateQuery: exited = DispatchGroup()
-        case .trackAction(let completion): exited = completion
-        }
+        let exited = DispatchGroup()
         // Install the handler before launch so even a fast exit is observed. waitUntilExit polls
         // the run loop, which adds up when checking a suspect domain job by job.
         exited.enter()
@@ -43,17 +50,26 @@ enum LaunchctlRunner {
         let seconds = Double(timeout.components.seconds) + Double(timeout.components.attoseconds) / 1e18
         guard exited.wait(timeout: .now() + seconds) == .success else {
             // Queries have no state to save. Never interrupt bootstrap or bootout mid-operation.
-            if case .terminateQuery = policy, process.isRunning {
-                kill(process.processIdentifier, SIGKILL)
-                exited.wait()
+            switch policy {
+            case .terminateQuery:
+                if process.isRunning {
+                    kill(process.processIdentifier, SIGKILL)
+                    exited.wait()
+                }
+            case .trackAction(let completion):
+                completion.group.enter()
+                exited.notify(queue: .global()) {
+                    readers.wait()
+                    let code = process.terminationStatus
+                    completion.finish(code == 0 ? nil : .failed(code, output.errorMessage))
+                }
             }
             throw LaunchctlCollector.CollectError.timedOut
         }
         readers.wait()
 
         guard process.terminationStatus == 0 else {
-            let message = String(decoding: output.err, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            throw LaunchctlCollector.CollectError.exited(process.terminationStatus, String(message.prefix(200)))
+            throw LaunchctlCollector.CollectError.exited(process.terminationStatus, output.errorMessage)
         }
         return String(decoding: output.out, as: UTF8.self)
     }
@@ -62,5 +78,10 @@ enum LaunchctlRunner {
     private final class OutputBox: @unchecked Sendable {
         var out = Data()
         var err = Data()
+
+        var errorMessage: String {
+            let message = String(decoding: err, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            return String(message.prefix(200))
+        }
     }
 }
