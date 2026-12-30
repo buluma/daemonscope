@@ -43,6 +43,7 @@ struct LaunchctlCollector: Sendable {
             }
             var listings: [String: DomainListing] = [:]
             var issues: [String] = []
+            var failedQueries: Set<String> = []
             var firstError: Error?
             for domain in ["system", "user/\(uid)", "gui/\(uid)"] {
                 do {
@@ -52,6 +53,7 @@ struct LaunchctlCollector: Sendable {
                     listings[domain] = listing
                 } catch {
                     firstError = firstError ?? error
+                    failedQueries.insert(domain)
                     issues.append("Couldn't list \(domain): \(error.localizedDescription)")
                 }
             }
@@ -62,6 +64,7 @@ struct LaunchctlCollector: Sendable {
             do {
                 details = LaunchctlDump.serviceBlocks(try collectOutput(["dumpstate"]), domains: Set(listings.keys))
             } catch {
+                failedQueries.insert("dumpstate")
                 issues.append("Job details unavailable: \(error.localizedDescription)")
             }
             let snapshot = LoadedSnapshot.build(listings: listings, details: details)
@@ -85,7 +88,8 @@ struct LaunchctlCollector: Sendable {
                 issues.append("\(suspect) listed jobs couldn't be confirmed and may be forged; their state is unknown.")
             }
             return LoadedSnapshot(
-                jobs: outcome.jobs, disabled: snapshot.disabled, queriedDomains: snapshot.queriedDomains, issues: issues)
+                jobs: outcome.jobs, disabled: snapshot.disabled, queriedDomains: snapshot.queriedDomains, issues: issues,
+                failedQueries: failedQueries)
         }
     }
 

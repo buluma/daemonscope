@@ -35,9 +35,18 @@ final class InventoryStore {
         case .timedOut:
             "Actions paused while launchctl finishes. If it hangs, restarting Daemonscope clears the lock but leaves the command running."
         case .awaitingRefresh:
-            loadedError != nil && !isRefreshing
-                ? "Actions paused because the inventory check failed. Click Refresh to retry."
-                : "Actions paused while the inventory refreshes."
+            isRefreshing
+                ? "Actions paused while the inventory refreshes."
+                : "Actions paused because the inventory check failed or was incomplete. Click Refresh to retry."
+        }
+    }
+
+    /// Whether the locked action is making progress, as opposed to waiting for the user to click Refresh.
+    var isActionUnderWay: Bool {
+        switch actionState {
+        case .idle: false
+        case .running, .timedOut: true
+        case .awaitingRefresh: isRefreshing
         }
     }
 
@@ -61,6 +70,8 @@ final class InventoryStore {
     private var timerTask: Task<Void, Never>?
     /// Set when an action timed out or finished during a refresh, whose results may predate the action.
     private var refreshAgain = false
+    /// The launchd domain of the last action that timed out, which the follow-up check must cover.
+    private var timedOutDomain: String?
 
     init(
         discovery: PlistDiscovery = .standard(),
@@ -90,9 +101,16 @@ final class InventoryStore {
             await refreshOnce()
         } while refreshAgain
         // A failed collection retains stale entries. After a timeout, wait for a successful retry.
-        if case .awaitingRefresh(_, let afterTimeout) = actionState, !afterTimeout || loadedError == nil {
+        if case .awaitingRefresh(_, let afterTimeout) = actionState, !afterTimeout || checkedTimedOutDomain {
             actionState = .idle
         }
+    }
+
+    /// A collection succeeds if any domain answers, so a success alone doesn't mean the job was checked. Without
+    /// `dumpstate`, a loaded job can't be linked to its plist, which would then look like it isn't loaded.
+    private var checkedTimedOutDomain: Bool {
+        guard loadedError == nil, let loaded, let timedOutDomain else { return false }
+        return loaded.failedQueries.isDisjoint(with: [timedOutDomain, "dumpstate"])
     }
 
     private func refreshOnce() async {
@@ -130,6 +148,8 @@ final class InventoryStore {
         }.value
         if case .failure(let error) = result, error as? JobControlError == .timedOut {
             actionState = .timedOut(entry.id)
+            // An agent that isn't loaded is only ever managed in the gui domain.
+            timedOutDomain = entry.loaded?.domain ?? "gui/\(uid)"
             let id = entry.id
             let description = "\(action.displayName) for \(entry.label ?? id)"
             completion.group.notify(queue: .main) { [weak self] in
