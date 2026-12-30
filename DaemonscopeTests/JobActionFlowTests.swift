@@ -109,6 +109,33 @@ struct JobActionFlowTests {
         #expect(store.actionInProgress == nil)
     }
 
+    @Test func timeoutDuringRefreshQueuesAnotherScanBeforeExit() async throws {
+        let (folder, plist) = try fixture()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let recorder = Recorder()
+        recorder.simulateTimeout = true
+        recorder.holdSecondCollection = true
+        recorder.actResult = .failure(LaunchctlCollector.CollectError.timedOut)
+        let store = store(folder: folder, plist: plist, recorder: recorder)
+        await store.refresh()
+        let entry = try #require(store.entries.first)
+
+        let refresh = Task { await store.refresh() }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while recorder.collections < 2, ContinuousClock.now < deadline { await Task.yield() }
+        #expect(recorder.collections == 2)
+        await #expect(throws: JobControlError.timedOut) { try await store.perform(.stop, on: entry) }
+        recorder.refreshGate.signal()
+        await refresh.value
+        #expect(recorder.collections == 3)
+        #expect(store.actionState == .timedOut(entry.id))
+
+        recorder.actGate.signal()
+        while store.actionInProgress != nil, ContinuousClock.now < deadline { await Task.yield() }
+        #expect(store.actionState == .idle)
+        #expect(recorder.collections == 4)
+    }
+
     @Test func timeoutKeepsActionsLockedUntilExitAndRefresh() async throws {
         let (folder, plist) = try fixture()
         defer { try? FileManager.default.removeItem(at: folder) }

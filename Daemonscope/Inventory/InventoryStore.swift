@@ -43,7 +43,7 @@ final class InventoryStore {
     private let controller: JobController
     let uid: uid_t
     private var timerTask: Task<Void, Never>?
-    /// Set when an action finished during a refresh, whose results may predate the action.
+    /// Set when an action timed out or finished during a refresh, whose results may predate the action.
     private var refreshAgain = false
 
     init(
@@ -63,7 +63,7 @@ final class InventoryStore {
     }
 
     /// Runs a refresh off the main thread. A call made while one is already running is ignored rather than
-    /// queued, so refreshes never overlap. An action that finishes during a refresh makes it run once more, since
+    /// queued, so refreshes never overlap. An action that times out or finishes during a refresh makes it run once more, since
     /// that refresh's results may predate the action.
     func refresh() async {
         guard !isRefreshing else { return }
@@ -114,7 +114,11 @@ final class InventoryStore {
                 Task { await self?.reconcile(entry.id) }
             }
             // Show any partial effect promptly. Only a refresh started after exit can unlock actions.
-            Task { await refresh() }
+            if isRefreshing {
+                refreshAgain = true
+            } else {
+                Task { await refresh() }
+            }
             throw JobControlError.timedOut
         }
         await reconcile(entry.id)
