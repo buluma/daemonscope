@@ -37,9 +37,14 @@ struct JobActionsSection: View {
                     ForEach(actions, id: \.self) { action in
                         Button(action.displayName + "…") { request(JobActionRequest(action: action, entry: entry, target: target)) }
                     }
-                    if store.actionInProgress == entry.id { ProgressView().controlSize(.small) }
+                    if store.actionInProgress == entry.id, store.isActionUnderWay { ProgressView().controlSize(.small) }
                 }
                 .disabled(store.actionInProgress != nil)
+                if !store.isActionUnderWay, let status = store.actionStatus {
+                    Text(status)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             case .readOnly(let reason):
                 Text(reason)
                     .font(.caption)

@@ -138,6 +138,14 @@ struct LaunchctlCollectorTests {
         #expect(snapshot.jobs.first { $0.label == "com.example.extra" }?.rowSuspect == true)
     }
 
+    @Test func snapshotNamesTheQueriesThatFailed() throws {
+        let snapshot = try LaunchctlCollector(uid: 501) { arguments, _ in
+            if arguments == ["dumpstate"] || arguments == ["print", "gui/501"] { throw LaunchctlCollector.CollectError.timedOut }
+            return "\(arguments[1]) = {\n\tservices = {\n\t}\n\tdisabled services = {\n\t}\n}\n"
+        }.collect()
+        #expect(snapshot.failedQueries == ["gui/501", "dumpstate"])
+    }
+
     @Test func dumpstateFailureKeepsListingsAndReportsIt() throws {
         let collector = LaunchctlCollector(uid: 501) { arguments, _ in
             if arguments == ["dumpstate"] { throw LaunchctlCollector.CollectError.timedOut }

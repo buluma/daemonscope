@@ -30,7 +30,7 @@ enum LaunchctlRunner {
         process.standardInput = FileHandle.nullDevice
         let exited = DispatchGroup()
         // Install the handler before launch so even a fast exit is observed. waitUntilExit polls
-        // the run loop, which adds up when checking a suspect domain job by job.
+        // the run loop and costs ~70 ms per call, which adds up when checking a suspect domain job by job.
         exited.enter()
         process.terminationHandler = { _ in exited.leave() }
 
@@ -49,7 +49,8 @@ enum LaunchctlRunner {
 
         let seconds = Double(timeout.components.seconds) + Double(timeout.components.attoseconds) / 1e18
         guard exited.wait(timeout: .now() + seconds) == .success else {
-            // Queries have no state to save. Never interrupt bootstrap or bootout mid-operation.
+            // Queries have no state to save, so SIGKILL enforces the deadline even if one ignores SIGTERM.
+            // Never interrupt bootstrap or bootout mid-operation.
             switch policy {
             case .terminateQuery:
                 if process.isRunning {

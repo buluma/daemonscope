@@ -200,12 +200,19 @@ struct LoadedSnapshot: Sendable {
     let queriedDomains: Set<String>?
     /// Partial failures, such as a domain that couldn't be listed or a missing dump.
     let issues: [String]
+    /// launchctl queries that got no usable answer: a domain's name, or `dumpstate`. A listing that answered but
+    /// looks forged isn't included; its jobs are confirmed one by one or marked unknown.
+    let failedQueries: Set<String>
 
-    init(jobs: [LoadedJob], disabled: [String: [String: Bool]], queriedDomains: Set<String>? = nil, issues: [String] = []) {
+    init(
+        jobs: [LoadedJob], disabled: [String: [String: Bool]], queriedDomains: Set<String>? = nil, issues: [String] = [],
+        failedQueries: Set<String> = []
+    ) {
         self.jobs = jobs
         self.disabled = disabled
         self.queriedDomains = queriedDomains
         self.issues = issues
+        self.failedQueries = failedQueries
     }
 
     /// Jobs and disabled lists come from `listings`. `details` (parsed `dumpstate` blocks, or `nil` without a

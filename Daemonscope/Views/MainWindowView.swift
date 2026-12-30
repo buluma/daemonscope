@@ -172,6 +172,8 @@ private struct JobTableView: View {
                 }
                 statusBar
             }
+            // Rows scroll underneath the inset, so the messages need the bar behind them too.
+            .background(.bar)
         }
     }
 
@@ -252,7 +254,6 @@ private struct JobTableView: View {
         .foregroundStyle(.secondary)
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .background(.bar)
     }
 }
 

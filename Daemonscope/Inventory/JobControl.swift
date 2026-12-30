@@ -291,7 +291,7 @@ extension JobAction {
             return "Stops the running process and starts it again."
         case .stop:
             return keepsAlive
-                ? "Sends SIGTERM to the running process. The plist on disk specifies KeepAlive. launchd may restart the job immediately. The loaded job may use older settings."
+                ? "Sends SIGTERM to the running process. The plist on disk specifies KeepAlive. launchd may restart the job immediately. Unload it to keep it stopped. The loaded job may use older settings."
                 : "Sends SIGTERM to the running process. The job stays loaded and can start again on demand. It may use older settings and restart immediately."
         case .load:
             return "Loads the job into \(target.domain) until you log out."

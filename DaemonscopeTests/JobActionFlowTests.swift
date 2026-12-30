@@ -16,6 +16,8 @@ private final class Recorder: @unchecked Sendable {
     let refreshGate = DispatchSemaphore(value: 0)
     var holdSecondCollection = false
     var failingCollection: Int?
+    /// Queries that get no answer in the third collection, the first one after a timed-out action exits.
+    var failedQueriesAfterExit: Set<String> = []
 
     var collections: Int { lock.withLock { _collections } }
     var actions: [[String]] { lock.withLock { _actions } }
@@ -28,6 +30,9 @@ private final class Recorder: @unchecked Sendable {
             }
             if holdSecondCollection && count == 2 { refreshGate.wait() }
             if count == failingCollection { throw LaunchctlCollector.CollectError.timedOut }
+            if count == 3, !failedQueriesAfterExit.isEmpty {
+                return LoadedSnapshot(jobs: snapshot.jobs, disabled: snapshot.disabled, failedQueries: failedQueriesAfterExit)
+            }
             return snapshot
         }
     }
@@ -148,6 +153,54 @@ struct JobActionFlowTests {
         #expect(store.lateActionMessage == nil)
     }
 
+    /// Times out a Stop, lets it exit, and waits for the refresh that follows.
+    private func stopAndExitLate(_ store: InventoryStore, _ entry: InventoryEntry, _ recorder: Recorder) async {
+        await #expect(throws: JobControlError.timedOut) { try await store.perform(.stop, on: entry) }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while (recorder.collections < 2 || store.isRefreshing), ContinuousClock.now < deadline { await Task.yield() }
+        #expect(store.isActionUnderWay)
+        recorder.actGate.signal()
+        while (recorder.collections < 3 || store.isRefreshing), ContinuousClock.now < deadline { await Task.yield() }
+        #expect(recorder.collections == 3)
+    }
+
+    @Test(arguments: ["gui/501", "dumpstate"])
+    func partialPostExitRefreshKeepsActionsLockedUntilRetry(failedQuery: String) async throws {
+        let (folder, plist) = try fixture()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let recorder = Recorder()
+        recorder.simulateTimeout = true
+        recorder.failedQueriesAfterExit = [failedQuery]
+        recorder.actResult = .failure(LaunchctlCollector.CollectError.timedOut)
+        let store = store(folder: folder, plist: plist, recorder: recorder)
+        await store.refresh()
+        let entry = try #require(store.entries.first)
+
+        await stopAndExitLate(store, entry, recorder)
+        #expect(store.loadedError == nil)
+        #expect(store.actionState == .awaitingRefresh(entry.id, afterTimeout: true))
+        #expect(store.actionStatus?.contains("Click Refresh") == true)
+        #expect(!store.isActionUnderWay)
+
+        await store.refresh()
+        #expect(store.actionState == .idle)
+    }
+
+    @Test func failureInAnotherDomainDoesNotKeepActionsLocked() async throws {
+        let (folder, plist) = try fixture()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let recorder = Recorder()
+        recorder.simulateTimeout = true
+        recorder.failedQueriesAfterExit = ["system"]
+        recorder.actResult = .failure(LaunchctlCollector.CollectError.timedOut)
+        let store = store(folder: folder, plist: plist, recorder: recorder)
+        await store.refresh()
+        let entry = try #require(store.entries.first)
+
+        await stopAndExitLate(store, entry, recorder)
+        #expect(store.actionState == .idle)
+    }
+
     @Test func timeoutDuringRefreshQueuesAnotherScanBeforeExit() async throws {
         let (folder, plist) = try fixture()
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -252,6 +305,10 @@ struct JobActionMessageTests {
         #expect(JobAction.stop.consequence(for: target(keepAlive: .conditional(["SuccessfulExit"]))).contains("KeepAlive"))
         #expect(!JobAction.stop.consequence(for: target(keepAlive: .always(false))).contains("KeepAlive"))
         #expect(!JobAction.stop.consequence(for: target()).contains("KeepAlive"))
+    }
+
+    @Test func stopSaysHowToKeepAKeepAliveJobStopped() {
+        #expect(JobAction.stop.consequence(for: target(keepAlive: .always(true))).contains("Unload it to keep it stopped"))
     }
 
     @Test func stopDistinguishesDiskSettingsFromLoadedSettings() {
