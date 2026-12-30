@@ -33,6 +33,9 @@ struct JobTarget: Sendable, Hashable {
     /// What launchd reported at the last refresh; `nil` when the job wasn't loaded.
     let loaded: LoadedJob?
 
+    /// A loaded job can still be running a previous version of the plist.
+    var program: String? { loaded == nil ? disk.executablePath : loaded?.program }
+
     var serviceTarget: String { "\(domain)/\(label)" }
 }
 
@@ -66,7 +69,7 @@ enum JobControlError: Error, Equatable, LocalizedError {
         case .launchFailed(let reason): "Couldn't run launchctl: \(reason)"
         case .failed(let code, let message):
             "launchctl exited with status \(code)" + (message.isEmpty ? "." : ": \(message)")
-        case .timedOut: "launchctl didn't finish in time. The result is unknown; refresh to see the job's state."
+        case .timedOut: "launchctl didn't finish in time. The result is unknown. Actions stay paused until launchctl exits and the inventory refreshes."
         }
     }
 }
@@ -171,17 +174,17 @@ struct JobController: Sendable {
     /// Read-only launchctl calls (`print`).
     let query: Launchctl
     /// launchctl calls that change state. Must not kill launchctl on timeout.
-    let act: Launchctl
+    let act: @Sendable ([String], Duration, DispatchGroup) throws -> String
     let readPlist: @Sendable (String, JobLocation) throws -> PlistFile
 
     static let live = JobController(
         uid: getuid(),
         query: { try LaunchctlCollector.run(executable: "/bin/launchctl", arguments: $0, timeout: $1) },
-        act: { try JobController.runAction(executable: "/bin/launchctl", arguments: $0, timeout: $1) },
+        act: { try JobController.runAction(executable: "/bin/launchctl", arguments: $0, timeout: $1, completion: $2) },
         readPlist: JobController.readPlistFile)
 
     /// Checks `entry` again and runs `action`. Blocks, so call it off the main actor.
-    func perform(_ action: JobAction, on entry: InventoryEntry) throws {
+    func perform(_ action: JobAction, on entry: InventoryEntry, completion: DispatchGroup = DispatchGroup()) throws {
         let target: JobTarget
         switch JobControl.eligibility(for: entry, uid: uid) {
         case .readOnly(let reason):
@@ -195,7 +198,7 @@ struct JobController: Sendable {
         if action == .load { try verifyPlist(target) }
 
         do {
-            _ = try act(JobControl.arguments(for: action, target: target), Self.actionTimeout)
+            _ = try act(JobControl.arguments(for: action, target: target), Self.actionTimeout, completion)
         } catch let error as JobControlError {
             throw error
         } catch LaunchctlCollector.CollectError.exited(let code, let message) {
@@ -225,7 +228,7 @@ struct JobController: Sendable {
             guard fields["path"] == loaded.path else {
                 throw JobControlError.changedSinceRefresh("launchd now reports a different plist for this job.")
             }
-            if let program = loaded.program, fields["program"] != program {
+            if fields["program"] != target.program {
                 throw JobControlError.changedSinceRefresh("launchd now reports a different program for this job.")
             }
         }
@@ -262,49 +265,11 @@ struct JobController: Sendable {
             isWritableByOthers: resolved.st_mode & (S_IWGRP | S_IWOTH) != 0)
     }
 
-    /// Runs a state-changing command. Unlike `LaunchctlCollector.run`, it never kills the command: stopping
-    /// `bootstrap` or `bootout` halfway could leave the job in a state nobody asked for. At the deadline it
-    /// stops waiting and throws `timedOut`; the command keeps running and its output is discarded.
-    static func runAction(executable: String, arguments: [String], timeout: Duration) throws -> String {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = arguments
-        let stdout = Pipe()
-        let stderr = Pipe()
-        process.standardOutput = stdout
-        process.standardError = stderr
-        process.standardInput = FileHandle.nullDevice
-        let exited = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in exited.signal() }
-
-        do {
-            try process.run()
-        } catch {
-            throw LaunchctlCollector.CollectError.launchFailed(error.localizedDescription)
-        }
-
-        let output = OutputBox()
-        let readers = DispatchGroup()
-        DispatchQueue.global().async(group: readers) { output.out = stdout.fileHandleForReading.readDataToEndOfFile() }
-        DispatchQueue.global().async(group: readers) { output.err = stderr.fileHandleForReading.readDataToEndOfFile() }
-
-        let seconds = Double(timeout.components.seconds) + Double(timeout.components.attoseconds) / 1e18
-        guard exited.wait(timeout: .now() + seconds) == .success else {
-            throw LaunchctlCollector.CollectError.timedOut
-        }
-        readers.wait()
-
-        guard process.terminationStatus == 0 else {
-            let message = String(decoding: output.err, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            throw LaunchctlCollector.CollectError.exited(process.terminationStatus, String(message.prefix(200)))
-        }
-        return String(decoding: output.out, as: UTF8.self)
-    }
-
-    /// Written by one reader each, and read only after `readers.wait()`.
-    private final class OutputBox: @unchecked Sendable {
-        var out = Data()
-        var err = Data()
+    static func runAction(
+        executable: String, arguments: [String], timeout: Duration, completion: DispatchGroup = DispatchGroup()
+    ) throws -> String {
+        try LaunchctlRunner.run(
+            executable: executable, arguments: arguments, timeout: timeout, policy: .trackAction(completion))
     }
 }
 

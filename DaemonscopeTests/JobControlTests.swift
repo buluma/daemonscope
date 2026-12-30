@@ -50,7 +50,7 @@ private final class FakeLaunchctl: @unchecked Sendable {
                 self.lock.withLock { self.queries.append(args) }
                 return try self.printOutput.get()
             },
-            act: { args, _ in
+            act: { args, _, _ in
                 self.lock.withLock { self.actions.append(args) }
                 return try self.actResult.get()
             },
@@ -170,6 +170,34 @@ struct JobControlArgumentTests {
 }
 
 struct JobControllerTests {
+    @Test func confirmationAndVerificationUseTheLoadedProgram() throws {
+        let job = entry(disk: disk(program: "/bin/replacement"))
+        guard case .manageable(let target, _) = JobControl.eligibility(for: job, uid: 501) else {
+            Issue.record("Expected a manageable loaded agent")
+            return
+        }
+        let message = JobActionRequest(action: .stop, entry: job, target: target).message
+        #expect(message.contains("Loaded program: /usr/local/bin/agent"))
+        #expect(message.contains("Program on disk: /bin/replacement"))
+        let changed = FakeLaunchctl(print: .success(printed(program: "/bin/replacement")))
+        #expect(throws: JobControlError.self) { try changed.controller().perform(.stop, on: job) }
+        #expect(changed.actions.isEmpty)
+    }
+
+    @Test func missingLoadedProgramIsNotInferredFromDisk() throws {
+        let job = entry(loaded: loaded(program: nil))
+        guard case .manageable(let target, _) = JobControl.eligibility(for: job, uid: 501) else {
+            Issue.record("Expected a manageable loaded agent")
+            return
+        }
+        let message = JobActionRequest(action: .stop, entry: job, target: target).message
+        #expect(message.contains("Loaded program: Unknown"))
+        #expect(message.contains("Program on disk: /usr/local/bin/agent"))
+        let changed = FakeLaunchctl(print: .success(printed()))
+        #expect(throws: JobControlError.self) { try changed.controller().perform(.stop, on: job) }
+        #expect(changed.actions.isEmpty)
+    }
+
     @Test func checksLaunchdThenActs() throws {
         let fake = FakeLaunchctl(print: .success(printed()))
         try fake.controller().perform(.stop, on: entry())
@@ -272,12 +300,16 @@ struct JobActionRunnerTests {
     @Test func stopsWaitingAtTheDeadlineWithoutKillingTheCommand() throws {
         let marker = FileManager.default.temporaryDirectory.appendingPathComponent("daemonscope-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: marker) }
+        let completion = DispatchGroup()
         let start = ContinuousClock.now
         #expect(throws: LaunchctlCollector.CollectError.timedOut) {
             try JobController.runAction(
-                executable: "/bin/sh", arguments: ["-c", "sleep 0.5; touch \"$0\"", marker.path], timeout: .milliseconds(100))
+                executable: "/bin/sh", arguments: ["-c", "sleep 0.5; touch \"$0\"", marker.path], timeout: .milliseconds(100),
+                completion: completion)
         }
         #expect(ContinuousClock.now - start < .milliseconds(450))
+        #expect(completion.wait(timeout: .now()) == .timedOut)
+        #expect(completion.wait(timeout: .now() + 5) == .success)
         // Left running, the command finishes its work.
         let deadline = ContinuousClock.now + .seconds(5)
         while !FileManager.default.fileExists(atPath: marker.path), ContinuousClock.now < deadline {
