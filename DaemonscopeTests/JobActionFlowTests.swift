@@ -11,13 +11,20 @@ private final class Recorder: @unchecked Sendable {
     /// Held until released, so a test can keep an action running.
     let actGate = DispatchSemaphore(value: 0)
     var holdsActions = false
+    var simulateTimeout = false
+    let refreshGate = DispatchSemaphore(value: 0)
+    var holdSecondCollection = false
 
     var collections: Int { lock.withLock { _collections } }
     var actions: [[String]] { lock.withLock { _actions } }
 
     func collector(_ snapshot: LoadedSnapshot) -> LaunchctlCollector {
         LaunchctlCollector { [self] in
-            lock.withLock { _collections += 1 }
+            let count = lock.withLock {
+                _collections += 1
+                return _collections
+            }
+            if holdSecondCollection && count == 2 { refreshGate.wait() }
             return snapshot
         }
     }
@@ -26,7 +33,14 @@ private final class Recorder: @unchecked Sendable {
         JobController(
             uid: 501,
             query: { _, _ in output },
-            act: { [self] args, _ in
+            act: { [self] args, _, completion in
+                if simulateTimeout {
+                    completion.enter()
+                    DispatchQueue.global().async { [self] in
+                        actGate.wait()
+                        completion.leave()
+                    }
+                }
                 lock.withLock { _actions.append(args) }
                 if holdsActions { actGate.wait() }
                 return try actResult.get()
@@ -95,6 +109,37 @@ struct JobActionFlowTests {
         #expect(store.actionInProgress == nil)
     }
 
+    @Test func timeoutKeepsActionsLockedUntilExitAndRefresh() async throws {
+        let (folder, plist) = try fixture()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let recorder = Recorder()
+        recorder.simulateTimeout = true
+        recorder.holdSecondCollection = true
+        recorder.actResult = .failure(LaunchctlCollector.CollectError.timedOut)
+        let store = store(folder: folder, plist: plist, recorder: recorder)
+        await store.refresh()
+        let entry = try #require(store.entries.first)
+        await #expect(throws: JobControlError.timedOut) { try await store.perform(.stop, on: entry) }
+        #expect(store.actionInProgress == entry.id)
+        await #expect(throws: JobControlError.notManageable("Another action is still running.")) {
+            try await store.perform(.restart, on: entry)
+        }
+        #expect(recorder.actions.count == 1)
+        #expect(store.actionState == .timedOut(entry.id))
+        // The timeout refresh is still collecting a snapshot when the action exits.
+        let deadline = ContinuousClock.now + .seconds(5)
+        while recorder.collections < 2, ContinuousClock.now < deadline { await Task.yield() }
+        #expect(recorder.collections == 2)
+        recorder.actGate.signal()
+        while store.actionState == .timedOut(entry.id), ContinuousClock.now < deadline { await Task.yield() }
+        #expect(store.actionState == .awaitingRefresh(entry.id))
+        #expect(store.actionInProgress == entry.id)
+        recorder.refreshGate.signal()
+        while store.actionInProgress != nil, ContinuousClock.now < deadline { await Task.yield() }
+        #expect(store.actionState == .idle)
+        #expect(recorder.collections == 3)
+    }
+
     @Test func onlyOneActionRunsAtATime() async throws {
         let (folder, plist) = try fixture()
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -123,7 +168,7 @@ struct JobActionMessageTests {
             disabledInPlist: nil, keepAlive: keepAlive, startInterval: nil, environmentVariables: [:])
         let job = LoadedJob(
             domain: "gui/501", label: "com.example.a", path: disk.path, submittedBy: nil, type: nil, state: "running",
-            pid: 1, program: nil, lastExit: nil, parentBundleID: nil)
+            pid: 1, program: disk.executablePath, lastExit: nil, parentBundleID: nil)
         return JobTarget(domain: "gui/501", label: "com.example.a", disk: disk, loaded: loaded ? job : nil)
     }
 

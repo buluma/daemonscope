@@ -13,7 +13,12 @@ struct JobActionRequest: Identifiable {
     /// Names exactly what will be acted on, so a lookalike label can't pass for another job.
     var message: String {
         var lines = [action.consequence(for: target), "", "Label: \(target.label)", "Plist: \(target.disk.path)"]
-        if let executable = target.disk.executablePath { lines.append("Program: \(executable)") }
+        if target.loaded != nil, target.program != target.disk.executablePath {
+            lines.append("Loaded program: \(target.program ?? "Unknown")")
+            lines.append("Program on disk: \(target.disk.executablePath ?? "Unknown")")
+        } else if let program = target.program {
+            lines.append("Program: \(program)")
+        }
         return lines.joined(separator: "\n")
     }
 }

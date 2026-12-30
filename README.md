@@ -68,7 +68,7 @@ Which actions are offered depends on the job's state. A disabled job offers only
 
 Everything else is read-only, and the Manage section says why: Apple's jobs, daemons (they run as root), app-bundled agents (their app registers them; use System Settings → General → Login Items), per-app instances, and any job whose state is Unknown or whose launchd output looked forged.
 
-Before acting, Daemonscope asks launchd about the job again and refuses if its plist or program changed since the last refresh. Before Load, it re-reads the plist and refuses unless it matches what you were shown and only you or root can change it. launchctl is never killed partway through an action: if it takes longer than 60 seconds, Daemonscope reports the result as unknown and refreshes. The menu bar stays read-only.
+If the loaded program differs from the one on disk, the confirmation shows both. Before acting, Daemonscope asks launchd about the job again and refuses if its plist or program changed since the last refresh. Before Load, it re-reads the plist and refuses unless it matches what you were shown and only you or root can change it. launchctl is never killed partway through an action: if it takes longer than 60 seconds, Daemonscope reports the result as unknown and refreshes. Further actions stay paused until the command exits and a fresh inventory check finishes. The menu bar stays read-only.
 
 ### Launch Services
 

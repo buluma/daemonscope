@@ -18,7 +18,20 @@ final class InventoryStore {
     private(set) var loadedError: String?
     private(set) var isRefreshing = false
     /// The job an action is running on; only one action runs at a time.
-    private(set) var actionInProgress: InventoryEntry.ID?
+    enum ActionState: Equatable {
+        case idle
+        case running(InventoryEntry.ID)
+        case timedOut(InventoryEntry.ID)
+        case awaitingRefresh(InventoryEntry.ID)
+    }
+
+    private(set) var actionState: ActionState = .idle
+    var actionInProgress: InventoryEntry.ID? {
+        switch actionState {
+        case .idle: nil
+        case .running(let id), .timedOut(let id), .awaitingRefresh(let id): id
+        }
+    }
 
     /// Partial problems in the launchd snapshot in use: a domain that couldn't be listed, missing details, or
     /// conflicting (forged) dump entries.
@@ -60,6 +73,7 @@ final class InventoryStore {
             refreshAgain = false
             await refreshOnce()
         } while refreshAgain
+        if case .awaitingRefresh = actionState { actionState = .idle }
     }
 
     private func refreshOnce() async {
@@ -87,20 +101,34 @@ final class InventoryStore {
     /// refused or failed; a refused action changes nothing.
     func perform(_ action: JobAction, on entry: InventoryEntry) async throws {
         guard actionInProgress == nil else { throw JobControlError.notManageable("Another action is still running.") }
-        actionInProgress = entry.id
-        defer { actionInProgress = nil }
+        actionState = .running(entry.id)
+        let completion = DispatchGroup()
 
         let controller = controller
         let result = await Task.detached(priority: .userInitiated) {
-            Result { try controller.perform(action, on: entry) }
+            Result { try controller.perform(action, on: entry, completion: completion) }
         }.value
-        // Refresh even after a failure: a timed-out or failed action may still have changed something.
+        if case .failure(let error) = result, error as? JobControlError == .timedOut {
+            actionState = .timedOut(entry.id)
+            completion.notify(queue: .main) { [weak self] in
+                Task { await self?.reconcile(entry.id) }
+            }
+            // Show any partial effect promptly. Only a refresh started after exit can unlock actions.
+            Task { await refresh() }
+            throw JobControlError.timedOut
+        }
+        await reconcile(entry.id)
+        try result.get()
+    }
+
+    private func reconcile(_ id: InventoryEntry.ID) async {
+        actionState = .awaitingRefresh(id)
+        // Even a failed action may have changed something.
         if isRefreshing {
             refreshAgain = true
         } else {
             await refresh()
         }
-        try result.get()
     }
 
     private func startTimer(every interval: Duration) {
