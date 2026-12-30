@@ -157,7 +157,22 @@ private struct JobTableView: View {
         // Filters live in a bar inside this column, not the window toolbar: on macOS the toolbar only splits at
         // the sidebar, so toolbar items here would drift to the far trailing edge, over the detail pane.
         .safeAreaInset(edge: .top, spacing: 0) { filterBar }
-        .safeAreaInset(edge: .bottom, spacing: 0) { statusBar }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
+                if let message = store.lateActionMessage {
+                    HStack {
+                        Text(message).textSelection(.enabled)
+                        Spacer()
+                        Button("Dismiss") { store.lateActionMessage = nil }
+                    }
+                    .padding(8)
+                }
+                if let status = store.actionStatus {
+                    Text(status).padding(8)
+                }
+                statusBar
+            }
+        }
     }
 
     private var filterBar: some View {
