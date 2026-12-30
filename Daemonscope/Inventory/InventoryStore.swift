@@ -120,6 +120,7 @@ final class InventoryStore {
     /// refused or failed; a refused action changes nothing.
     func perform(_ action: JobAction, on entry: InventoryEntry) async throws {
         guard actionInProgress == nil else { throw JobControlError.notManageable("Another action is still running.") }
+        lateActionMessage = nil
         actionState = .running(entry.id)
         let completion = ActionCompletion()
 

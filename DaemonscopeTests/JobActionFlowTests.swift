@@ -139,6 +139,13 @@ struct JobActionFlowTests {
         await store.refresh()
         #expect(store.actionState == .idle)
         #expect(store.loadedError == nil)
+        #expect(store.lateActionMessage?.contains("No process to signal.") == true)
+
+        recorder.simulateTimeout = false
+        recorder.actResult = .success("")
+        try await store.perform(.stop, on: entry)
+        #expect(recorder.actions.count == 2)
+        #expect(store.lateActionMessage == nil)
     }
 
     @Test func timeoutDuringRefreshQueuesAnotherScanBeforeExit() async throws {
